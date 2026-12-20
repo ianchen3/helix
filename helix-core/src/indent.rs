@@ -793,6 +793,7 @@ fn candidate_body_for_new_line<'a>(
 /// Prepare an indent query by computing:
 /// - The node from which to start the query (this is non-trivial due to `@extend` captures)
 /// - The indent captures for all relevant nodes.
+/// - Whether that node was chosen by an `@extend` capture.
 #[allow(clippy::too_many_arguments)]
 #[allow(clippy::type_complexity)]
 fn init_indent_query<'a, 'b>(
@@ -808,6 +809,7 @@ fn init_indent_query<'a, 'b>(
     Node<'a>,
     HashMap<usize, Vec<IndentCapture<'b>>>,
     Vec<std::ops::Range<u32>>,
+    bool,
 )> {
     // The innermost tree-sitter node which is considered for the indent
     // computation. It may change if some preceding node is extended
@@ -869,8 +871,10 @@ fn init_indent_query<'a, 'b>(
         .is_some();
 
     // Check for extend captures, potentially changing the node that the indent calculation starts with
+    let mut extended = false;
     if let Some(deepest_preceding) = deepest_preceding {
         if !descended {
+            let before = node.id();
             extend_nodes(
                 &mut node,
                 deepest_preceding,
@@ -880,9 +884,10 @@ fn init_indent_query<'a, 'b>(
                 tab_width,
                 indent_width,
             );
+            extended = node.id() != before;
         }
     }
-    Some((node, query_result.indent_captures, opaque_ranges))
+    Some((node, query_result.indent_captures, opaque_ranges, extended))
 }
 
 /// Use the syntax tree to determine the indentation for a given position.
@@ -1060,7 +1065,7 @@ fn containment_accounting<'a>(
     // Reuse the standard setup: this applies @extend repositioning / body-descent
     // and returns the per-node capture map (all ancestors of the cursor intersect
     // the query range, so their captures are present).
-    let (start_node, captures, opaque_ranges) = init_indent_query(
+    let (start_node, captures, opaque_ranges, extended) = init_indent_query(
         query,
         root,
         text,
@@ -1120,7 +1125,11 @@ fn containment_accounting<'a>(
             }
 
             let node_start = get_node_start_line(text, &node, new_line_byte_pos);
+            // An `@extend`ed start node continues onto the target line even when it
+            // ends before it (a brace-less body has no closing token), and so do
+            // all its ancestors.
             let end = get_node_end_line(text, &node, new_line_byte_pos);
+            let end = if extended { end.max(target_line) } else { end };
             // `scope "header"` (set by the query on a brace-less body rule such as
             // `(if_statement consequence: (_) @indent (#set! scope "header"))`)
             // opens the scope at the *header* — the captured node's parent — so the
