@@ -139,6 +139,8 @@ impl EditorView {
             }
         }
 
+        Self::doc_inactive_regions_highlights_into(doc, theme, &mut overlays);
+
         if let Some(overlay) = Self::doc_document_link_highlights(doc, theme) {
             overlays.push(overlay);
         }
@@ -344,6 +346,32 @@ impl EditorView {
         let range = start..visible_range.end as u32;
 
         Some(syntax.rainbow_highlights(text, theme.rainbow_length(), loader, range))
+    }
+
+    /// Highlights for inactive preprocessor regions (clangd's `textDocument/inactiveRegions`
+    /// extension), styled with the `ui.inactive` theme key, falling back to `comment`.
+    pub fn doc_inactive_regions_highlights_into(
+        doc: &Document,
+        theme: &Theme,
+        overlay_highlights: &mut Vec<OverlayHighlights>,
+    ) {
+        let mut regions = doc
+            .inactive_regions()
+            .filter(|regions| !regions.is_empty())
+            .peekable();
+        if regions.peek().is_none() {
+            return;
+        }
+        let Some(highlight) = theme
+            .find_highlight_exact("ui.inactive")
+            .or_else(|| theme.find_highlight_exact("comment"))
+        else {
+            return;
+        };
+        overlay_highlights.extend(regions.map(|ranges| OverlayHighlights::Homogeneous {
+            highlight,
+            ranges: ranges.to_vec(),
+        }));
     }
 
     /// Get highlight spans for document diagnostics

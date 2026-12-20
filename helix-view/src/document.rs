@@ -204,6 +204,9 @@ pub struct Document {
     pub(crate) modified_since_accessed: bool,
 
     pub(crate) diagnostics: Vec<Diagnostic>,
+    /// Inactive preprocessor regions reported through clangd's `textDocument/inactiveRegions`
+    /// extension: sorted, non-overlapping char ranges, keyed by the reporting language server.
+    pub(crate) inactive_regions: HashMap<LanguageServerId, Vec<std::ops::Range<usize>>>,
     pub(crate) language_servers: HashMap<LanguageServerName, Arc<Client>>,
 
     diff_handle: Option<DiffHandle>,
@@ -752,6 +755,7 @@ impl Document {
             changes,
             old_state,
             diagnostics: Vec::new(),
+            inactive_regions: HashMap::new(),
             version: 0,
             history: Cell::new(History::default()),
             savepoints: Vec::new(),
@@ -1570,6 +1574,17 @@ impl Document {
             )
         });
 
+        // map inactive preprocessor regions over changes too, so they follow edits until the
+        // language server sends a fresh set. Text inserted inside a region (including at either
+        // edge) is treated as part of it.
+        for regions in self.inactive_regions.values_mut() {
+            changes.update_positions(regions.iter_mut().flat_map(|region| {
+                let std::ops::Range { start, end } = region;
+                [(start, Assoc::Before), (end, Assoc::After)]
+            }));
+            regions.retain(|region| region.start < region.end);
+        }
+
         // Update the inlay hint annotations' positions, helping ensure they are displayed in the proper place
         let apply_inlay_hint_changes = |annotations: &mut Vec<InlineAnnotation>| {
             changes.update_positions(
@@ -2295,6 +2310,36 @@ impl Document {
     pub fn clear_diagnostics_for_language_server(&mut self, id: LanguageServerId) {
         self.diagnostics
             .retain(|d| d.provider.language_server_id() != Some(id));
+        self.inactive_regions.remove(&id);
+    }
+
+    /// Replace the inactive preprocessor regions (clangd `textDocument/inactiveRegions`)
+    /// reported by the given language server.
+    pub fn set_inactive_regions(
+        &mut self,
+        id: LanguageServerId,
+        mut regions: Vec<std::ops::Range<usize>>,
+    ) {
+        regions.retain(|region| region.start < region.end);
+        regions.sort_unstable_by_key(|region| region.start);
+        // Overlay highlights expect non-overlapping ranges, so merge any overlaps.
+        let mut merged: Vec<std::ops::Range<usize>> = Vec::with_capacity(regions.len());
+        for region in regions {
+            match merged.last_mut() {
+                Some(last) if region.start <= last.end => last.end = last.end.max(region.end),
+                _ => merged.push(region),
+            }
+        }
+        if merged.is_empty() {
+            self.inactive_regions.remove(&id);
+        } else {
+            self.inactive_regions.insert(id, merged);
+        }
+    }
+
+    /// Inactive preprocessor regions, one sorted, non-overlapping list per language server.
+    pub fn inactive_regions(&self) -> impl Iterator<Item = &[std::ops::Range<usize>]> {
+        self.inactive_regions.values().map(Vec::as_slice)
     }
 
     /// Get the document's auto pairs. If the document has a recognized
@@ -2534,6 +2579,50 @@ mod test {
     use arc_swap::ArcSwap;
 
     use super::*;
+
+    #[test]
+    fn inactive_regions_follow_edits() {
+        let text = Rope::from("#ifdef X\nint a;\nint b;\n#endif\nint c;\n");
+        let mut doc = Document::from(
+            text,
+            None,
+            Arc::new(ArcSwap::new(Arc::new(Config::default()))),
+            Arc::new(ArcSwap::from_pointee(syntax::Loader::default())),
+        );
+        let view = ViewId::default();
+        doc.set_selection(view, Selection::single(0, 0));
+        let id = LanguageServerId::default();
+        let regions = |doc: &Document| -> Vec<std::ops::Range<usize>> {
+            doc.inactive_regions().flatten().cloned().collect()
+        };
+        let edit = |doc: &mut Document, from: usize, to: usize, insert: Option<&str>| {
+            let transaction =
+                Transaction::change(doc.text(), [(from, to, insert.map(Into::into))].into_iter());
+            doc.apply(&transaction, view);
+        };
+
+        // empty ranges are dropped and overlapping ones merged
+        doc.set_inactive_regions(id, vec![14..18, 9..15, 3..3]);
+        assert_eq!(regions(&doc), vec![9..18]);
+
+        // "int a;\nint b;"
+        doc.set_inactive_regions(id, vec![9..22]);
+        // typing at either edge of a region extends it
+        edit(&mut doc, 9, 9, Some("x"));
+        assert_eq!(regions(&doc), vec![9..23]);
+        edit(&mut doc, 23, 23, Some("y"));
+        assert_eq!(regions(&doc), vec![9..24]);
+        // text before a region shifts it
+        edit(&mut doc, 0, 0, Some("zz"));
+        assert_eq!(regions(&doc), vec![11..26]);
+        // deleting all of a region's text removes it
+        edit(&mut doc, 11, 26, None);
+        assert_eq!(regions(&doc), Vec::<std::ops::Range<usize>>::new());
+
+        doc.set_inactive_regions(id, vec![0..4]);
+        doc.clear_diagnostics_for_language_server(id);
+        assert_eq!(regions(&doc), Vec::<std::ops::Range<usize>>::new());
+    }
 
     #[test]
     fn changeset_to_changes_ignore_line_endings() {

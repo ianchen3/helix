@@ -947,6 +947,42 @@ impl Application {
                     Notification::ProgressMessage(_params) => {
                         // do nothing
                     }
+                    Notification::InactiveRegions(params) => {
+                        // clangd extension: preprocessor branches that are compiled out
+                        let language_server = language_server!();
+                        if !language_server.is_initialized() {
+                            log::error!("Discarding inactiveRegions notification sent by an uninitialized server: {}", language_server.name());
+                            return;
+                        }
+                        let offset_encoding = language_server.offset_encoding();
+                        let uri = match helix_core::Uri::try_from(params.text_document.uri) {
+                            Ok(uri) => uri,
+                            Err(err) => {
+                                log::error!("{err}");
+                                return;
+                            }
+                        };
+                        let Some(doc) = self
+                            .editor
+                            .documents_mut()
+                            .find(|doc| doc.uri().is_some_and(|u| u == uri))
+                        else {
+                            return;
+                        };
+                        let regions = params
+                            .regions
+                            .into_iter()
+                            .filter_map(|range| {
+                                helix_lsp::util::lsp_range_to_range(
+                                    doc.text(),
+                                    range,
+                                    offset_encoding,
+                                )
+                            })
+                            .map(|range| range.from()..range.to())
+                            .collect();
+                        doc.set_inactive_regions(server_id, regions);
+                    }
                     Notification::Exit => {
                         let status =
                             format!("Language server exited: {}", language_server!().name());
